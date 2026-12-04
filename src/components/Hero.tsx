@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
+import { HeroCore } from './HeroCore'
+import { AgentStrip, type AgentName, type AgentState } from './AgentStrip'
 
-function WireframeGlobe() {
+const ORDER: AgentName[] = ['planner', 'coder', 'tester', 'reviewer']
+const IDLE_STATES: Record<AgentName, AgentState> = { planner: 'idle', coder: 'idle', tester: 'idle', reviewer: 'idle' }
+const DONE_STATES: Record<AgentName, AgentState> = { planner: 'done', coder: 'done', tester: 'done', reviewer: 'done' }
+const DEFAULT_NOTE = 'Four agents. One human approval per pull request.'
+
+export function WireframeGlobe() {
   const canvas = useRef<HTMLCanvasElement>(null)
   useEffect(() => {
     const cv = canvas.current
@@ -44,30 +51,52 @@ function WireframeGlobe() {
     window.addEventListener('resize', size)
     return () => { cancelAnimationFrame(frame); window.removeEventListener('resize', size) }
   }, [])
-  return <canvas ref={canvas} id="cv" aria-label="Animated wireframe of agents working around a central code block" role="img" />
+  return <canvas ref={canvas} aria-label="Animated wireframe of agents working around a central code block" role="img" />
 }
 
 export function Hero() {
-  const [agents, setAgents] = useState<Record<string, 'on' | 'done' | ''>>({})
-  useEffect(() => {
-    const update = (event: Event) => {
-      const detail = (event as CustomEvent<{ agent?: string; state: 'on' | 'done' }>).detail
-      if (detail.agent) setAgents(current => ({ ...current, [detail.agent!]: detail.state }))
-    }
-    const reset = () => setAgents({})
-    window.addEventListener('agent-stage', update)
-    window.addEventListener('agent-reset', reset)
-    return () => { window.removeEventListener('agent-stage', update); window.removeEventListener('agent-reset', reset) }
-  }, [])
+  const [active, setActive] = useState(false)
+  const [agentStates, setAgentStates] = useState<Record<AgentName, AgentState>>(IDLE_STATES)
+  const [note, setNote] = useState(DEFAULT_NOTE)
+  const timers = useRef<number[]>([])
+
+  useEffect(() => () => { timers.current.forEach(window.clearTimeout) }, [])
+
+  const runDemo = () => {
+    timers.current.forEach(window.clearTimeout)
+    timers.current = []
+    setAgentStates(IDLE_STATES)
+    setActive(true)
+    setNote('Agents at work...')
+    ORDER.forEach((_name, i) => {
+      const id = window.setTimeout(() => {
+        setAgentStates(() => {
+          const next = { ...IDLE_STATES }
+          ORDER.forEach((n, j) => { next[n] = j < i ? 'done' : j === i ? 'on' : 'idle' })
+          return next
+        })
+      }, 500 + i * 1500)
+      timers.current.push(id)
+    })
+    const finalId = window.setTimeout(() => {
+      setAgentStates(DONE_STATES)
+      setActive(false)
+      setNote('Pull request ready. A human reviews and approves it.')
+    }, 500 + ORDER.length * 1500)
+    timers.current.push(finalId)
+  }
+
   return <section className="hero light"><div className="wrap rail">
     <i className="reg" style={{ left: -9, top: -9 }} /><i className="reg" style={{ right: -9, top: -9 }} />
-    <div className="hero-copy"><div className="tag">[ DEVELOPMENT LIFECYCLE AGENT ]</div><h1 style={{ marginTop: 18 }}>From user story to pull request.</h1>
-      <p className="lede">A team of agents reads the story, plans the work, writes the code, runs the tests and opens a pull request. A developer approves every one.</p>
-      <div className="hero-actions"><a className="btn" href="#pr">See a pull request</a><a className="btn mint" href="#stories">Send a story</a></div><a className="hero-note" href="#run">watch the six stages run</a>
+    <div className="hero-copy"><div className="tag" data-reveal style={{ ['--reveal-delay' as string]: '0ms' }}>[ DEVELOPMENT LIFECYCLE AGENT ]</div><h1 data-reveal style={{ marginTop: 18, ['--reveal-delay' as string]: '70ms' }}>A small team that <span className="hero-highlight">ships like a big one.</span></h1>
+      <p className="lede" data-reveal style={{ ['--reveal-delay' as string]: '140ms' }}>AI agents that plan, code, test and review, so your engineers can focus on the work that matters. Every change still gets a human sign&#8209;off.</p>
+      <div className="hero-actions" data-reveal style={{ ['--reveal-delay' as string]: '210ms' }}><a className="btn" href="#pr">See a pull request</a><button className="btn mint" type="button" onClick={runDemo}>Send a story</button></div><a className="hero-note" data-reveal style={{ ['--reveal-delay' as string]: '260ms' }} href="#run">watch the six stages run</a>
+      <AgentStrip states={agentStates} note={note} />
     </div>
-    <div className="hatch"><div className="stage-art" id="hero-art"><WireframeGlobe />
-      <span className={`chip ${agents.planner ?? ''}`} id="chip-planner" style={{ left: '5%', top: '30%' }}><i />PLANNER AGENT</span><span className={`chip ${agents.coder ?? ''}`} id="chip-coder" style={{ left: '5%', top: '44%' }}><i />CODER AGENT</span>
-      <span className={`chip ${agents.tester ?? ''}`} id="chip-tester" style={{ right: '5%', top: '30%', ['--nudge' as string]: '-6px' }}><i />TESTER AGENT</span><span className={`chip ${agents.reviewer ?? ''}`} id="chip-reviewer" style={{ right: '5%', top: '44%', ['--nudge' as string]: '-6px' }}><i />REVIEW AGENT</span>
-    </div></div>
+    <div className="art" data-reveal style={{ ['--reveal-delay' as string]: '120ms' }}>
+      <HeroCore active={active} />
+      <span className="cap tl">[ Agent core ]</span>
+      <span className="cap br">04 agents &middot; <b>human approval required</b></span>
+    </div>
   </div></section>
 }

@@ -1,0 +1,477 @@
+diff --git a/app/routers/auth.py b/app/routers/auth.py
+index 9e3b2fc..6d416c0 100644
+--- a/app/routers/auth.py
++++ b/app/routers/auth.py
+@@ -31,7 +31,7 @@ async def login(user : UserLogin, db: Session = Depends(get_db)):
+     tracker = TokenTracker(db_user.id)
+     token_info = {
+         "used": await tracker.get_current_usage(),
+-        "limit": tracker.get_tokens_limit(),
++        "limit": await tracker.get_tokens_limit(),
+         "remaining": await tracker.get_remaining_tokens(),
+         "status": await tracker.check_warning()
+     }
+diff --git a/app/routers/chat.py b/app/routers/chat.py
+index e5fa096..04dfd09 100644
+--- a/app/routers/chat.py
++++ b/app/routers/chat.py
+@@ -70,6 +70,12 @@ class EmailApproval(BaseModel):
+ @router.post("")
+ @limiter.limit("30/minute")
+ async def chat(request: ChatRequest, current_user = Depends(get_current_user), db: Session = Depends(get_db)):
++    tracker = TokenTracker(current_user.id)
++    tokens_used = len(request.message.split()) * 2  # simple token estimation
++
++    # AC1+AC2: atomic quota check-and-reserve before the agent runs
++    await tracker.reserve_tokens(tokens_used)
++
+     redis_key = f"chat_history:{current_user.id}"
+     stored_history = await get_from_redis(redis_key)
+     history = json.loads(stored_history) if stored_history else request.history
+@@ -90,13 +96,16 @@ async def chat(request: ChatRequest, current_user = Depends(get_current_user), d
+         "db": db
+     }
+ 
+-    tracker = TokenTracker(current_user.id)
+-    tokens_used = len(request.message.split()) * 2# Simple token estimation
+-    result = await agent.ainvoke(initial_state)
+-    await tracker.increment_token(tokens_used)
++    try:
++        result = await agent.ainvoke(initial_state)
++    except Exception:
++        # AC3: refund reserved tokens if the agent call fails
++        await tracker.refund_tokens(tokens_used)
++        raise
++
+     new_history = append_turn(history, request.message, result.get("response", ""), result.get("tool", ""))
+     await save_to_redis(redis_key, json.dumps(new_history))
+-    return {"response": result.get("response", ""), "history": new_history, "agent_used": result.get("tool", ""),"tokens":{"used": await tracker.get_current_usage(), "remaining": await tracker.get_remaining_tokens(),"status": await tracker.check_warning()}}
++    return {"response": result.get("response", ""), "history": new_history, "agent_used": result.get("tool", ""), "tokens": {"used": await tracker.get_current_usage(), "remaining": await tracker.get_remaining_tokens(), "status": await tracker.check_warning()}}
+ 
+ @router.get("/history")
+ async def get_history(current_user = Depends(get_current_user)):
+@@ -155,7 +164,7 @@ async def get_tokens(current_user = Depends(get_current_user)):
+     tracker = TokenTracker(current_user.id)
+     return {
+         "used": await tracker.get_current_usage(),
+-        "limit": tracker.get_tokens_limit(),
++        "limit": await tracker.get_tokens_limit(),
+         "remaining": await tracker.get_remaining_tokens(),
+         "status": await tracker.check_warning()
+     }
+@@ -176,6 +185,7 @@ async def websocket_chat(websocket: WebSocket):
+         return
+ 
+     tracker = TokenTracker(user.get("user_id"))
++    tokens_used = len(data.split()) * 2  # simple token estimation
+ 
+     await websocket.accept()
+ 
+@@ -186,6 +196,15 @@ async def websocket_chat(websocket: WebSocket):
+         await websocket.close(code=1008)
+         return
+ 
++    # AC1+AC2: atomic quota check-and-reserve before the agent runs
++    try:
++        await tracker.reserve_tokens(tokens_used)
++    except HTTPException as exc:
++        remaining = exc.detail.get("remaining", 0) if isinstance(exc.detail, dict) else 0
++        await websocket.send_text(f"__error__Token quota exceeded. Remaining: {remaining}")
++        await websocket.close(code=1008)
++        return
++
+     db = SessionLocal()
+     heartbeat_task = None
+     stream_task = None
+@@ -257,8 +276,6 @@ async def websocket_chat(websocket: WebSocket):
+ 
+                 if websocket.client_state == WebSocketState.CONNECTED:
+                     await websocket.send_text("[DONE]")
+-                    tokens_used = len(data.split()) * 2# Simple token estimation
+-                    await tracker.increment_token(tokens_used)
+                     await websocket.send_text(
+                         "__tokens__" + json.dumps({
+                             "used": await tracker.get_current_usage(),
+@@ -268,14 +285,20 @@ async def websocket_chat(websocket: WebSocket):
+                     )
+ 
+             except asyncio.TimeoutError:
++                # AC3: refund on failure
++                await tracker.refund_tokens(tokens_used)
+                 if websocket.client_state == WebSocketState.CONNECTED:
+                     await websocket.send_text("__error__Operation timed out")
+             except LLMError as e:
++                # AC3: refund on failure
++                await tracker.refund_tokens(tokens_used)
+                 # Already retried with backoff inside the LLM client; show the user-safe message.
+                 print(json.dumps({"event": "request_failed", "status": e.status, "detail": e.detail[:200]}))
+                 if websocket.client_state == WebSocketState.CONNECTED:
+                     await websocket.send_text(f"__error__{e}")
+             except Exception as e:
++                # AC3: refund on failure
++                await tracker.refund_tokens(tokens_used)
+                 print(f"Stream error: {e}\n{traceback.format_exc()}")
+                 if websocket.client_state == WebSocketState.CONNECTED:
+                     await websocket.send_text("__error__Something went wrong while handling that request. Please try again.")
+diff --git a/app/utils/token_tracker.py b/app/utils/token_tracker.py
+index a448efb..a34c6c4 100644
+--- a/app/utils/token_tracker.py
++++ b/app/utils/token_tracker.py
+@@ -1,45 +1,63 @@
+ from datetime import datetime, timedelta
+-from contextlib import asynccontextmanager
++import asyncio
+ 
+ from app.models.user import User
+ from app.database import SessionLocal
+-from app.utils.redis import redis_client  # use raw client for atomic ops
+-
+-
+-# ---------------------------
+-# DB Session Manager (safe)
+-# ---------------------------
+-def get_db():
+-    db = SessionLocal()
+-    try:
+-        yield db
+-    finally:
+-        db.close()
++from app.utils.redis import redis_client
++from fastapi import HTTPException
++
++# Atomically check quota and reserve tokens.
++# KEYS[1] = usage counter key
++# ARGV[1] = amount to reserve, ARGV[2] = limit (-1 means no limit), ARGV[3] = expire seconds
++# Returns [new_total, previous_total]; new_total == -1 means quota exceeded (no increment done).
++_RESERVE_SCRIPT = """
++local key = KEYS[1]
++local amount = tonumber(ARGV[1])
++local limit = tonumber(ARGV[2])
++local expire_secs = tonumber(ARGV[3])
++local raw = redis.call('GET', key)
++local current = tonumber(raw) or 0
++if limit >= 0 and current + amount > limit then
++  return {-1, current}
++end
++local new_val = redis.call('INCRBY', key, amount)
++if redis.call('TTL', key) == -1 then
++  redis.call('EXPIRE', key, expire_secs)
++end
++return {new_val, current}
++"""
++
++# Atomically decrement counter, clamped at 0.
++# KEYS[1] = usage counter key, ARGV[1] = amount to return
++_REFUND_SCRIPT = """
++local key = KEYS[1]
++local amount = tonumber(ARGV[1])
++local raw = redis.call('GET', key)
++local current = tonumber(raw) or 0
++local new_val = math.max(0, current - amount)
++redis.call('SET', key, tostring(new_val))
++return new_val
++"""
+ 
+ 
+ class TokenTracker:
+     def __init__(self, user_id: int):
+         self.user_id = user_id
+ 
+-    # ---------------------------
+-    # Redis Key Generator
+-    # ---------------------------
+     def _get_key(self):
+         now = datetime.utcnow()
+         return f"tokens:{self.user_id}:{now.year}:{now.month}"
+ 
+-    # ---------------------------
+-    # Expiry (end of month)
+-    # ---------------------------
++    def _get_limit_cache_key(self):
++        return f"tokens_limit:{self.user_id}"
++
+     def _seconds_until_month_end(self):
+         now = datetime.utcnow()
+         next_month = (now.replace(day=28) + timedelta(days=4)).replace(day=1)
+         return int((next_month - now).total_seconds())
+ 
+-    # ---------------------------
+-    # Get Token Limit (DB)
+-    # ---------------------------
+-    def get_tokens_limit(self):
++    def _fetch_limit_from_db(self):
++        """Blocking DB read; always call via asyncio.to_thread."""
+         db = SessionLocal()
+         try:
+             user = db.query(User).filter(User.id == self.user_id).first()
+@@ -47,61 +65,66 @@ class TokenTracker:
+         finally:
+             db.close()
+ 
+-    # ---------------------------
+-    # Get Current Usage (ASYNC)
+-    # ---------------------------
++    async def get_tokens_limit(self):
++        """Return token limit, served from Redis cache (1-hour TTL) to avoid blocking DB queries."""
++        limit_key = self._get_limit_cache_key()
++        cached = await redis_client.get(limit_key)
++        if cached is not None:
++            val = cached.decode() if isinstance(cached, bytes) else str(cached)
++            return int(val) if val != "none" else None
++        limit = await asyncio.to_thread(self._fetch_limit_from_db)
++        await redis_client.set(limit_key, str(limit) if limit is not None else "none", ex=3600)
++        return limit
++
+     async def get_current_usage(self):
+         key = self._get_key()
+         current = await redis_client.get(key)
+         return int(current) if current else 0
+ 
+-    # ---------------------------
+-    # Atomic Increment (ASYNC SAFE ⚡)
+-    # ---------------------------
+-    async def increment_token(self, tokens_used: int):
++    async def reserve_tokens(self, tokens: int) -> int:
++        """
++        Atomically check quota and reserve tokens before the agent runs (AC1, AC2).
++        Raises HTTPException(429) with remaining token count if quota would be exceeded.
++        Returns new usage total on success.
++        """
++        limit = await self.get_tokens_limit()
+         key = self._get_key()
+-
+-        # Atomic increment
+-        new_total = await redis_client.incrby(key, tokens_used)
+-
+-        # Set expiry only if key is new
+-        if new_total == tokens_used:
+-            await redis_client.expire(key, self._seconds_until_month_end())
+-
+-        # Check limit AFTER increment (rollback if exceeded)
+-        limit = self.get_tokens_limit()
+-        if limit and new_total > limit:
+-            # rollback
+-            await redis_client.decrby(key, tokens_used)
+-            raise Exception("Token limit exceeded")
+-
++        expire_secs = self._seconds_until_month_end()
++        limit_arg = limit if limit is not None else -1
++
++        result = await redis_client.eval(
++            _RESERVE_SCRIPT, 1, key,
++            str(tokens), str(limit_arg), str(expire_secs)
++        )
++        new_total, previous = int(result[0]), int(result[1])
++        if new_total == -1:
++            remaining = max(limit - previous, 0) if limit is not None else 0
++            raise HTTPException(
++                status_code=429,
++                detail={"error": "Token quota exceeded", "remaining": remaining}
++            )
+         return new_total
+ 
+-    # ---------------------------
+-    # Check Remaining Tokens (ASYNC)
+-    # ---------------------------
++    async def refund_tokens(self, tokens: int) -> None:
++        """Return reserved tokens after a failed agent call (AC3)."""
++        key = self._get_key()
++        await redis_client.eval(_REFUND_SCRIPT, 1, key, str(tokens))
++
+     async def get_remaining_tokens(self):
+-        limit = self.get_tokens_limit()
++        limit = await self.get_tokens_limit()
+         if not limit:
+             return None
+-
+         usage = await self.get_current_usage()
+         return max(limit - usage, 0)
+ 
+-    # ---------------------------
+-    # Usage Warning (80%) (ASYNC)
+-    # ---------------------------
+     async def check_warning(self):
+-        limit = self.get_tokens_limit()
++        limit = await self.get_tokens_limit()
+         usage = await self.get_current_usage()
+-
+         if not limit:
+             return None
+-
+         percent = usage / limit
+-
+         if percent >= 1:
+             return "LIMIT_EXCEEDED"
+         elif percent >= 0.8:
+             return "WARNING_80_PERCENT"
+-        return "OK"
+\ No newline at end of file
++        return "OK"
+diff --git a/pytest.ini b/pytest.ini
+new file mode 100644
+index 0000000..2f4c80e
+--- /dev/null
++++ b/pytest.ini
+@@ -0,0 +1,2 @@
++[pytest]
++asyncio_mode = auto
+diff --git a/tests/test_token_tracker.py b/tests/test_token_tracker.py
+new file mode 100644
+index 0000000..29ebc2b
+--- /dev/null
++++ b/tests/test_token_tracker.py
+@@ -0,0 +1,154 @@
++"""
++Tests for OA-214: atomic token quota reservation, 429 path, and refund.
++
++Each test creates its own redis.asyncio client and patches the module-level
++redis_client to avoid cross-event-loop errors (the module-level client is
++bound to the import-time event loop, which differs from the test loop).
++"""
++import os
++import asyncio
++import pytest
++import pytest_asyncio
++import redis.asyncio as aioredis
++from unittest.mock import patch
++from fastapi import HTTPException
++
++os.environ.setdefault("SECRET_KEY", "testsecret")
++
++from app.utils.token_tracker import TokenTracker
++
++
++_TEST_USER_ID = 999999
++
++
++@pytest_asyncio.fixture
++async def r():
++    """Fresh Redis client per test, isolated from the module-level client."""
++    url = os.getenv("REDIS_URL", "redis://localhost:6379")
++    client = aioredis.from_url(url)
++    yield client
++    await client.aclose()
++
++
++@pytest_asyncio.fixture
++async def tracker(r):
++    """TokenTracker for a dedicated test user with keys pre-cleared."""
++    t = TokenTracker(_TEST_USER_ID)
++    keys = [t._get_key(), t._get_limit_cache_key()]
++    await r.delete(*keys)
++    with patch("app.utils.token_tracker.redis_client", r):
++        yield t
++    await r.delete(*keys)
++
++
++# ---------------------------------------------------------------------------
++# AC1: requests that would exceed the quota get HTTP 429 with remaining count
++# ---------------------------------------------------------------------------
++async def test_reserve_exceeds_limit_raises_429(tracker, r):
++    await r.set(tracker._get_limit_cache_key(), "100")
++    await r.set(tracker._get_key(), "95")
++
++    with pytest.raises(HTTPException) as exc_info:
++        await tracker.reserve_tokens(10)  # 95 + 10 > 100
++
++    assert exc_info.value.status_code == 429
++    detail = exc_info.value.detail
++    assert isinstance(detail, dict)
++    assert detail["remaining"] == 5  # limit - previous = 100 - 95
++
++
++async def test_reserve_does_not_invoke_when_429(tracker, r):
++    """Usage counter must not change on a rejected reservation."""
++    await r.set(tracker._get_limit_cache_key(), "50")
++    await r.set(tracker._get_key(), "50")  # already at limit
++
++    with pytest.raises(HTTPException):
++        await tracker.reserve_tokens(1)
++
++    usage = await tracker.get_current_usage()
++    assert usage == 50  # unchanged
++
++
++# ---------------------------------------------------------------------------
++# AC2: single atomic operation — concurrent requests cannot exceed the limit
++# ---------------------------------------------------------------------------
++async def test_concurrent_requests_cannot_exceed_limit(tracker, r):
++    """Under concurrency, total usage must never exceed the limit."""
++    limit = 100
++    per_request = 15  # ceil(100/15) = 7 fit; 10 requests → 3 must be rejected
++    num_requests = 10
++
++    await r.set(tracker._get_limit_cache_key(), str(limit))
++
++    results = await asyncio.gather(
++        *[tracker.reserve_tokens(per_request) for _ in range(num_requests)],
++        return_exceptions=True,
++    )
++
++    successes = [v for v in results if isinstance(v, int)]
++    failures = [v for v in results if isinstance(v, HTTPException)]
++
++    final_usage = await tracker.get_current_usage()
++    assert final_usage <= limit, f"Usage {final_usage} exceeded limit {limit}"
++    assert len(successes) >= 1, "At least one request should succeed"
++    assert len(failures) >= 1, "At least one request should be rejected"
++    for f in failures:
++        assert f.status_code == 429
++
++
++async def test_exact_limit_succeeds(tracker, r):
++    """A reservation that lands exactly on the limit must not be rejected."""
++    await r.set(tracker._get_limit_cache_key(), "100")
++    await r.set(tracker._get_key(), "90")
++
++    new_total = await tracker.reserve_tokens(10)  # 90 + 10 == 100
++    assert new_total == 100
++
++
++# ---------------------------------------------------------------------------
++# AC3: tokens reserved before an agent call are refunded on failure
++# ---------------------------------------------------------------------------
++async def test_refund_restores_usage(tracker, r):
++    await r.set(tracker._get_limit_cache_key(), "1000")
++
++    new_total = await tracker.reserve_tokens(50)
++    assert new_total == 50
++
++    await tracker.refund_tokens(50)
++
++    usage = await tracker.get_current_usage()
++    assert usage == 0
++
++
++async def test_refund_does_not_go_below_zero(tracker, r):
++    await r.set(tracker._get_limit_cache_key(), "1000")
++    await r.set(tracker._get_key(), "10")
++
++    await tracker.refund_tokens(999)  # more than current usage
++
++    usage = await tracker.get_current_usage()
++    assert usage == 0
++
++
++# ---------------------------------------------------------------------------
++# No-limit users are never blocked
++# ---------------------------------------------------------------------------
++async def test_no_limit_allows_large_reservation(tracker, r):
++    await r.set(tracker._get_limit_cache_key(), "none")
++
++    new_total = await tracker.reserve_tokens(1_000_000)
++    assert new_total == 1_000_000
++
++
++# ---------------------------------------------------------------------------
++# Limit is served from Redis cache (no DB query on second call)
++# ---------------------------------------------------------------------------
++async def test_limit_cache_is_used(tracker, r):
++    await r.set(tracker._get_limit_cache_key(), "500")
++
++    limit = await tracker.get_tokens_limit()
++    assert limit == 500
++
++    # Second call should still return 500 (from cache) without touching DB
++    limit2 = await tracker.get_tokens_limit()
++    assert limit2 == 500

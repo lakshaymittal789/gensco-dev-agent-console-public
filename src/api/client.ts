@@ -1,16 +1,18 @@
 import { STORIES, STAGES, STAGES_BY_STORY, MOCK_PULL_REQUEST, type Story } from '../data/mock'
+import type { QaLiveEvent, QaReport } from '../data/qa'
 
 const baseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
 export interface RunEvent {
-  type: 'stage-start' | 'stage-log' | 'stage-done' | 'complete' | 'stopped' | 'failed'
+  type: 'stage-start' | 'stage-log' | 'stage-done' | 'complete' | 'stopped' | 'failed' | 'qa'
   stage: number
   agent?: string
   message?: string
   tokens?: number
+  qa?: QaLiveEvent
 }
-export interface PullRequest { id: string; runId?: string; storyId?: string; title: string; localOnly?: boolean; diff?: string; stat?: string }
-export interface RunOptions { revisionOf?: string; comment?: string }
+export interface PullRequest { id: string; runId?: string; storyId?: string; title: string; localOnly?: boolean; diff?: string; stat?: string; url?: string; number?: number; branch?: string; sourceRepo?: string; workspace?: string; baseBranch?: string; runnerMode?: string; qaReport?: QaReport }
+export interface RunOptions { revisionOf?: string; comment?: string; story?: Story }
 export type ReviewDecision = 'approve' | 'changes'
 
 let sessionToken: string | null = null
@@ -34,7 +36,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     if (!retry.ok) throw new Error(`API request failed (${retry.status})`)
     return retry.json() as Promise<T>
   }
-  if (!response.ok) throw new Error(`API request failed (${response.status})`)
+  if (!response.ok) {
+    const detail = await response.json().then((body: { error?: unknown }) => (typeof body.error === 'string' ? body.error : ''), () => '')
+    throw new Error(detail || `API request failed (${response.status})`)
+  }
   return response.json() as Promise<T>
 }
 
@@ -42,8 +47,11 @@ export async function getStories(): Promise<Story[]> {
   return baseUrl ? request<Story[]>('/stories') : STORIES
 }
 
+const customStories = new Map<string, Story>()
+
 export async function startRun(storyId: string, options?: RunOptions): Promise<{ id: string }> {
-  if (baseUrl) return request<{ id: string }>('/runs', { method: 'POST', body: JSON.stringify({ storyId, ...options }) })
+  if (options?.story) customStories.set(storyId, options.story)
+  if (baseUrl) return request<{ id: string }>('/runs', { method: 'POST', body: JSON.stringify({ storyId, revisionOf: options?.revisionOf, comment: options?.comment, story: options?.story }) })
   return { id: storyId }
 }
 
@@ -60,7 +68,7 @@ export function streamRunEvents(runId: string, onEvent: (event: RunEvent) => voi
       } catch { /* Ignore malformed event payloads. */ }
     }
     source.onmessage = handle
-    for (const name of ['stage-start', 'stage-log', 'stage-done', 'complete', 'stopped', 'failed']) source.addEventListener(name, ((event: MessageEvent<string>) => {
+    for (const name of ['stage-start', 'stage-log', 'stage-done', 'complete', 'stopped', 'failed', 'qa']) source.addEventListener(name, ((event: MessageEvent<string>) => {
       try {
         const payload = JSON.parse(event.data) as RunEvent
         onEvent(payload)
@@ -92,7 +100,7 @@ export async function stopRun(runId: string): Promise<void> {
 
 export async function getPullRequest(runId: string): Promise<PullRequest> {
   if (baseUrl) return request<PullRequest>(`/runs/${encodeURIComponent(runId)}/pull-request`)
-  const story = STORIES.find(item => item.id === runId) ?? STORIES[0]
+  const story = customStories.get(runId) ?? STORIES.find(item => item.id === runId) ?? STORIES[0]
   return { id: `mock-pr-${runId}`, runId, storyId: story.id, title: `${story.id} ${story.title.replace(/^Fix: /, 'Fix ').slice(0, 60)}` }
 }
 

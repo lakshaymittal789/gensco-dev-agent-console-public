@@ -1,0 +1,233 @@
+{
+  "id": "gh-2c436663-b31d-4fa7-8ac2-7f56a8751bf8",
+  "runId": "2c436663-b31d-4fa7-8ac2-7f56a8751bf8",
+  "storyId": "OA-214",
+  "title": "OA-214: Fix: token quota can be bypassed under concurrent load, and quota checks deadlock the API",
+  "url": "https://github.com/lakshaymittal789/ai-marketplace-qa-demo/pull/1",
+  "number": 1,
+  "branch": "agent/oa-214-1795595633656",
+  "diff": "diff --git a/app/routers/auth.py b/app/routers/auth.py\nindex 9e3b2fc..6d416c0 100644\n--- a/app/routers/auth.py\n+++ b/app/routers/auth.py\n@@ -31,7 +31,7 @@ async def login(user : UserLogin, db: Session = Depends(get_db)):\n     tracker = TokenTracker(db_user.id)\n     token_info = {\n         \"used\": await tracker.get_current_usage(),\n-        \"limit\": tracker.get_tokens_limit(),\n+        \"limit\": await tracker.get_tokens_limit(),\n         \"remaining\": await tracker.get_remaining_tokens(),\n         \"status\": await tracker.check_warning()\n     }\ndiff --git a/app/routers/chat.py b/app/routers/chat.py\nindex e5fa096..04dfd09 100644\n--- a/app/routers/chat.py\n+++ b/app/routers/chat.py\n@@ -70,6 +70,12 @@ class EmailApproval(BaseModel):\n @router.post(\"\")\n @limiter.limit(\"30/minute\")\n async def chat(request: ChatRequest, current_user = Depends(get_current_user), db: Session = Depends(get_db)):\n+    tracker = TokenTracker(current_user.id)\n+    tokens_used = len(request.message.split()) * 2  # simple token estimation\n+\n+    # AC1+AC2: atomic quota check-and-reserve before the agent runs\n+    await tracker.reserve_tokens(tokens_used)\n+\n     redis_key = f\"chat_history:{current_user.id}\"\n     stored_history = await get_from_redis(redis_key)\n     history = json.loads(stored_history) if stored_history else request.history\n@@ -90,13 +96,16 @@ async def chat(request: ChatRequest, current_user = Depends(get_current_user), d\n         \"db\": db\n     }\n \n-    tracker = TokenTracker(current_user.id)\n-    tokens_used = len(request.message.split()) * 2# Simple token estimation\n-    result = await agent.ainvoke(initial_state)\n-    await tracker.increment_token(tokens_used)\n+    try:\n+        result = await agent.ainvoke(initial_state)\n+    except Exception:\n+        # AC3: refund reserved tokens if the agent call fails\n+        await tracker.refund_tokens(tokens_used)\n+        raise\n+\n     new_history = append_turn(history, request.message, result.get(\"response\", \"\"), result.get(\"tool\", \"\"))\n     await save_to_redis(redis_key, json.dumps(new_history))\n-    return {\"response\": result.get(\"response\", \"\"), \"history\": new_history, \"agent_used\": result.get(\"tool\", \"\"),\"tokens\":{\"used\": await tracker.get_current_usage(), \"remaining\": await tracker.get_remaining_tokens(),\"status\": await tracker.check_warning()}}\n+    return {\"response\": result.get(\"response\", \"\"), \"history\": new_history, \"agent_used\": result.get(\"tool\", \"\"), \"tokens\": {\"used\": await tracker.get_current_usage(), \"remaining\": await tracker.get_remaining_tokens(), \"status\": await tracker.check_warning()}}\n \n @router.get(\"/history\")\n async def get_history(current_user = Depends(get_current_user)):\n@@ -155,7 +164,7 @@ async def get_tokens(current_user = Depends(get_current_user)):\n     tracker = TokenTracker(current_user.id)\n     return {\n         \"used\": await tracker.get_current_usage(),\n-        \"limit\": tracker.get_tokens_limit(),\n+        \"limit\": await tracker.get_tokens_limit(),\n         \"remaining\": await tracker.get_remaining_tokens(),\n         \"status\": await tracker.check_warning()\n     }\n@@ -176,6 +185,7 @@ async def websocket_chat(websocket: WebSocket):\n         return\n \n     tracker = TokenTracker(user.get(\"user_id\"))\n+    tokens_used = len(data.split()) * 2  # simple token estimation\n \n     await websocket.accept()\n \n@@ -186,6 +196,15 @@ async def websocket_chat(websocket: WebSocket):\n         await websocket.close(code=1008)\n         return\n \n+    # AC1+AC2: atomic quota check-and-reserve before the agent runs\n+    try:\n+        await tracker.reserve_tokens(tokens_used)\n+    except HTTPException as exc:\n+        remaining = exc.detail.get(\"remaining\", 0) if isinstance(exc.detail, dict) else 0\n+        await websocket.send_text(f\"__error__Token quota exceeded. Remaining: {remaining}\")\n+        await websocket.close(code=1008)\n+        return\n+\n     db = SessionLocal()\n     heartbeat_task = None\n     stream_task = None\n@@ -257,8 +276,6 @@ async def websocket_chat(websocket: WebSocket):\n \n                 if websocket.client_state == WebSocketState.CONNECTED:\n                     await websocket.send_text(\"[DONE]\")\n-                    tokens_used = len(data.split()) * 2# Simple token estimation\n-                    await tracker.increment_token(tokens_used)\n                     await websocket.send_text(\n                         \"__tokens__\" + json.dumps({\n                             \"used\": await tracker.get_current_usage(),\n@@ -268,14 +285,20 @@ async def websocket_chat(websocket: WebSocket):\n                     )\n \n             except asyncio.TimeoutError:\n+                # AC3: refund on failure\n+                await tracker.refund_tokens(tokens_used)\n                 if websocket.client_state == WebSocketState.CONNECTED:\n                     await websocket.send_text(\"__error__Operation timed out\")\n             except LLMError as e:\n+                # AC3: refund on failure\n+                await tracker.refund_tokens(tokens_used)\n                 # Already retried with backoff inside the LLM client; show the user-safe message.\n                 print(json.dumps({\"event\": \"request_failed\", \"status\": e.status, \"detail\": e.detail[:200]}))\n                 if websocket.client_state == WebSocketState.CONNECTED:\n                     await websocket.send_text(f\"__error__{e}\")\n             except Exception as e:\n+                # AC3: refund on failure\n+                await tracker.refund_tokens(tokens_used)\n                 print(f\"Stream error: {e}\\n{traceback.format_exc()}\")\n                 if websocket.client_state == WebSocketState.CONNECTED:\n                     await websocket.send_text(\"__error__Something went wrong while handling that request. Please try again.\")\ndiff --git a/app/utils/token_tracker.py b/app/utils/token_tracker.py\nindex a448efb..a34c6c4 100644\n--- a/app/utils/token_tracker.py\n+++ b/app/utils/token_tracker.py\n@@ -1,45 +1,63 @@\n from datetime import datetime, timedelta\n-from contextlib import asynccontextmanager\n+import asyncio\n \n from app.models.user import User\n from app.database import SessionLocal\n-from app.utils.redis import redis_client  # use raw client for atomic ops\n-\n-\n-# ---------------------------\n-# DB Session Manager (safe)\n-# ---------------------------\n-def get_db():\n-    db = SessionLocal()\n-    try:\n-        yield db\n-    finally:\n-        db.close()\n+from app.utils.redis import redis_client\n+from fastapi import HTTPException\n+\n+# Atomically check quota and reserve tokens.\n+# KEYS[1] = usage counter key\n+# ARGV[1] = amount to reserve, ARGV[2] = limit (-1 means no limit), ARGV[3] = expire seconds\n+# Returns [new_total, previous_total]; new_total == -1 means quota exceeded (no increment done).\n+_RESERVE_SCRIPT = \"\"\"\n+local key = KEYS[1]\n+local amount = tonumber(ARGV[1])\n+local limit = tonumber(ARGV[2])\n+local expire_secs = tonumber(ARGV[3])\n+local raw = redis.call('GET', key)\n+local current = tonumber(raw) or 0\n+if limit >= 0 and current + amount > limit then\n+  return {-1, current}\n+end\n+local new_val = redis.call('INCRBY', key, amount)\n+if redis.call('TTL', key) == -1 then\n+  redis.call('EXPIRE', key, expire_secs)\n+end\n+return {new_val, current}\n+\"\"\"\n+\n+# Atomically decrement counter, clamped at 0.\n+# KEYS[1] = usage counter key, ARGV[1] = amount to return\n+_REFUND_SCRIPT = \"\"\"\n+local key = KEYS[1]\n+local amount = tonumber(ARGV[1])\n+local raw = redis.call('GET', key)\n+local current = tonumber(raw) or 0\n+local new_val = math.max(0, current - amount)\n+redis.call('SET', key, tostring(new_val))\n+return new_val\n+\"\"\"\n \n \n class TokenTracker:\n     def __init__(self, user_id: int):\n         self.user_id = user_id\n \n-    # ---------------------------\n-    # Redis Key Generator\n-    # ---------------------------\n     def _get_key(self):\n         now = datetime.utcnow()\n         return f\"tokens:{self.user_id}:{now.year}:{now.month}\"\n \n-    # ---------------------------\n-    # Expiry (end of month)\n-    # ---------------------------\n+    def _get_limit_cache_key(self):\n+        return f\"tokens_limit:{self.user_id}\"\n+\n     def _seconds_until_month_end(self):\n         now = datetime.utcnow()\n         next_month = (now.replace(day=28) + timedelta(days=4)).replace(day=1)\n         return int((next_month - now).total_seconds())\n \n-    # ---------------------------\n-    # Get Token Limit (DB)\n-    # ---------------------------\n-    def get_tokens_limit(self):\n+    def _fetch_limit_from_db(self):\n+        \"\"\"Blocking DB read; always call via asyncio.to_thread.\"\"\"\n         db = SessionLocal()\n         try:\n             user = db.query(User).filter(User.id == self.user_id).first()\n@@ -47,61 +65,66 @@ class TokenTracker:\n         finally:\n             db.close()\n \n-    # ---------------------------\n-    # Get Current Usage (ASYNC)\n-    # ---------------------------\n+    async def get_tokens_limit(self):\n+        \"\"\"Return token limit, served from Redis cache (1-hour TTL) to avoid blocking DB queries.\"\"\"\n+        limit_key = self._get_limit_cache_key()\n+        cached = await redis_client.get(limit_key)\n+        if cached is not None:\n+            val = cached.decode() if isinstance(cached, bytes) else str(cached)\n+            return int(val) if val != \"none\" else None\n+        limit = await asyncio.to_thread(self._fetch_limit_from_db)\n+        await redis_client.set(limit_key, str(limit) if limit is not None else \"none\", ex=3600)\n+        return limit\n+\n     async def get_current_usage(self):\n         key = self._get_key()\n         current = await redis_client.get(key)\n         return int(current) if current else 0\n \n-    # ---------------------------\n-    # Atomic Increment (ASYNC SAFE ⚡)\n-    # ---------------------------\n-    async def increment_token(self, tokens_used: int):\n+    async def reserve_tokens(self, tokens: int) -> int:\n+        \"\"\"\n+        Atomically check quota and reserve tokens before the agent runs (AC1, AC2).\n+        Raises HTTPException(429) with remaining token count if quota would be exceeded.\n+        Returns new usage total on success.\n+        \"\"\"\n+        limit = await self.get_tokens_limit()\n         key = self._get_key()\n-\n-        # Atomic increment\n-        new_total = await redis_client.incrby(key, tokens_used)\n-\n-        # Set expiry only if key is new\n-        if new_total == tokens_used:\n-            await redis_client.expire(key, self._seconds_until_month_end())\n-\n-        # Check limit AFTER increment (rollback if exceeded)\n-        limit = self.get_tokens_limit()\n-        if limit and new_total > limit:\n-            # rollback\n-            await redis_client.decrby(key, tokens_used)\n-            raise Exception(\"Token limit exceeded\")\n-\n+        expire_secs = self._seconds_until_month_end()\n+        limit_arg = limit if limit is not None else -1\n+\n+        result = await redis_client.eval(\n+            _RESERVE_SCRIPT, 1, key,\n+            str(tokens), str(limit_arg), str(expire_secs)\n+        )\n+        new_total, previous = int(result[0]), int(result[1])\n+        if new_total == -1:\n+            remaining = max(limit - previous, 0) if limit is not None else 0\n+            raise HTTPException(\n+                status_code=429,\n+                detail={\"error\": \"Token quota exceeded\", \"remaining\": remaining}\n+            )\n         return new_total\n \n-    # ---------------------------\n-    # Check Remaining Tokens (ASYNC)\n-    # ---------------------------\n+    async def refund_tokens(self, tokens: int) -> None:\n+        \"\"\"Return reserved tokens after a failed agent call (AC3).\"\"\"\n+        key = self._get_key()\n+        await redis_client.eval(_REFUND_SCRIPT, 1, key, str(tokens))\n+\n     async def get_remaining_tokens(self):\n-        limit = self.get_tokens_limit()\n+        limit = await self.get_tokens_limit()\n         if not limit:\n             return None\n-\n         usage = await self.get_current_usage()\n         return max(limit - usage, 0)\n \n-    # ---------------------------\n-    # Usage Warning (80%) (ASYNC)\n-    # ---------------------------\n     async def check_warning(self):\n-        limit = self.get_tokens_limit()\n+        limit = await self.get_tokens_limit()\n         usage = await self.get_current_usage()\n-\n         if not limit:\n             return None\n-\n         percent = usage / limit\n-\n         if percent >= 1:\n             return \"LIMIT_EXCEEDED\"\n         elif percent >= 0.8:\n             return \"WARNING_80_PERCENT\"\n-        return \"OK\"\n\\ No newline at end of file\n+        return \"OK\"\ndiff --git a/pytest.ini b/pytest.ini\nnew file mode 100644\nindex 0000000..2f4c80e\n--- /dev/null\n+++ b/pytest.ini\n@@ -0,0 +1,2 @@\n+[pytest]\n+asyncio_mode = auto\ndiff --git a/tests/test_token_tracker.py b/tests/test_token_tracker.py\nnew file mode 100644\nindex 0000000..29ebc2b\n--- /dev/null\n+++ b/tests/test_token_tracker.py\n@@ -0,0 +1,154 @@\n+\"\"\"\n+Tests for OA-214: atomic token quota reservation, 429 path, and refund.\n+\n+Each test creates its own redis.asyncio client and patches the module-level\n+redis_client to avoid cross-event-loop errors (the module-level client is\n+bound to the import-time event loop, which differs from the test loop).\n+\"\"\"\n+import os\n+import asyncio\n+import pytest\n+import pytest_asyncio\n+import redis.asyncio as aioredis\n+from unittest.mock import patch\n+from fastapi import HTTPException\n+\n+os.environ.setdefault(\"SECRET_KEY\", \"testsecret\")\n+\n+from app.utils.token_tracker import TokenTracker\n+\n+\n+_TEST_USER_ID = 999999\n+\n+\n+@pytest_asyncio.fixture\n+async def r():\n+    \"\"\"Fresh Redis client per test, isolated from the module-level client.\"\"\"\n+    url = os.getenv(\"REDIS_URL\", \"redis://localhost:6379\")\n+    client = aioredis.from_url(url)\n+    yield client\n+    await client.aclose()\n+\n+\n+@pytest_asyncio.fixture\n+async def tracker(r):\n+    \"\"\"TokenTracker for a dedicated test user with keys pre-cleared.\"\"\"\n+    t = TokenTracker(_TEST_USER_ID)\n+    keys = [t._get_key(), t._get_limit_cache_key()]\n+    await r.delete(*keys)\n+    with patch(\"app.utils.token_tracker.redis_client\", r):\n+        yield t\n+    await r.delete(*keys)\n+\n+\n+# ---------------------------------------------------------------------------\n+# AC1: requests that would exceed the quota get HTTP 429 with remaining count\n+# ---------------------------------------------------------------------------\n+async def test_reserve_exceeds_limit_raises_429(tracker, r):\n+    await r.set(tracker._get_limit_cache_key(), \"100\")\n+    await r.set(tracker._get_key(), \"95\")\n+\n+    with pytest.raises(HTTPException) as exc_info:\n+        await tracker.reserve_tokens(10)  # 95 + 10 > 100\n+\n+    assert exc_info.value.status_code == 429\n+    detail = exc_info.value.detail\n+    assert isinstance(detail, dict)\n+    assert detail[\"remaining\"] == 5  # limit - previous = 100 - 95\n+\n+\n+async def test_reserve_does_not_invoke_when_429(tracker, r):\n+    \"\"\"Usage counter must not change on a rejected reservation.\"\"\"\n+    await r.set(tracker._get_limit_cache_key(), \"50\")\n+    await r.set(tracker._get_key(), \"50\")  # already at limit\n+\n+    with pytest.raises(HTTPException):\n+        await tracker.reserve_tokens(1)\n+\n+    usage = await tracker.get_current_usage()\n+    assert usage == 50  # unchanged\n+\n+\n+# ---------------------------------------------------------------------------\n+# AC2: single atomic operation — concurrent requests cannot exceed the limit\n+# ---------------------------------------------------------------------------\n+async def test_concurrent_requests_cannot_exceed_limit(tracker, r):\n+    \"\"\"Under concurrency, total usage must never exceed the limit.\"\"\"\n+    limit = 100\n+    per_request = 15  # ceil(100/15) = 7 fit; 10 requests → 3 must be rejected\n+    num_requests = 10\n+\n+    await r.set(tracker._get_limit_cache_key(), str(limit))\n+\n+    results = await asyncio.gather(\n+        *[tracker.reserve_tokens(per_request) for _ in range(num_requests)],\n+        return_exceptions=True,\n+    )\n+\n+    successes = [v for v in results if isinstance(v, int)]\n+    failures = [v for v in results if isinstance(v, HTTPException)]\n+\n+    final_usage = await tracker.get_current_usage()\n+    assert final_usage <= limit, f\"Usage {final_usage} exceeded limit {limit}\"\n+    assert len(successes) >= 1, \"At least one request should succeed\"\n+    assert len(failures) >= 1, \"At least one request should be rejected\"\n+    for f in failures:\n+        assert f.status_code == 429\n+\n+\n+async def test_exact_limit_succeeds(tracker, r):\n+    \"\"\"A reservation that lands exactly on the limit must not be rejected.\"\"\"\n+    await r.set(tracker._get_limit_cache_key(), \"100\")\n+    await r.set(tracker._get_key(), \"90\")\n+\n+    new_total = await tracker.reserve_tokens(10)  # 90 + 10 == 100\n+    assert new_total == 100\n+\n+\n+# ---------------------------------------------------------------------------\n+# AC3: tokens reserved before an agent call are refunded on failure\n+# ---------------------------------------------------------------------------\n+async def test_refund_restores_usage(tracker, r):\n+    await r.set(tracker._get_limit_cache_key(), \"1000\")\n+\n+    new_total = await tracker.reserve_tokens(50)\n+    assert new_total == 50\n+\n+    await tracker.refund_tokens(50)\n+\n+    usage = await tracker.get_current_usage()\n+    assert usage == 0\n+\n+\n+async def test_refund_does_not_go_below_zero(tracker, r):\n+    await r.set(tracker._get_limit_cache_key(), \"1000\")\n+    await r.set(tracker._get_key(), \"10\")\n+\n+    await tracker.refund_tokens(999)  # more than current usage\n+\n+    usage = await tracker.get_current_usage()\n+    assert usage == 0\n+\n+\n+# ---------------------------------------------------------------------------\n+# No-limit users are never blocked\n+# ---------------------------------------------------------------------------\n+async def test_no_limit_allows_large_reservation(tracker, r):\n+    await r.set(tracker._get_limit_cache_key(), \"none\")\n+\n+    new_total = await tracker.reserve_tokens(1_000_000)\n+    assert new_total == 1_000_000\n+\n+\n+# ---------------------------------------------------------------------------\n+# Limit is served from Redis cache (no DB query on second call)\n+# ---------------------------------------------------------------------------\n+async def test_limit_cache_is_used(tracker, r):\n+    await r.set(tracker._get_limit_cache_key(), \"500\")\n+\n+    limit = await tracker.get_tokens_limit()\n+    assert limit == 500\n+\n+    # Second call should still return 500 (from cache) without touching DB\n+    limit2 = await tracker.get_tokens_limit()\n+    assert limit2 == 500\n",
+  "stat": " app/routers/auth.py         |   2 +-\n app/routers/chat.py         |  39 ++++++++---\n app/utils/token_tracker.py  | 139 ++++++++++++++++++++++-----------------\n pytest.ini                  |   2 +\n tests/test_token_tracker.py | 154 ++++++++++++++++++++++++++++++++++++++++++++\n 5 files changed, 269 insertions(+), 67 deletions(-)\n",
+  "sourceRepo": "lakshaymittal789/ai-marketplace-qa-demo",
+  "workspace": "C:\\AgentWorkspaces\\sandbox-env",
+  "baseBranch": "main",
+  "runnerMode": "github",
+  "qaReport": {
+    "verdict": "PASS",
+    "storyId": "OA-214",
+    "branch": "agent/oa-214-1795595633656",
+    "baseRef": "origin/main",
+    "attempt": 1,
+    "generatedAt": "2026-11-25T08:40:30.126Z",
+    "durationSeconds": 43,
+    "plan": [
+      {
+        "id": "T1",
+        "check": "Run the full pytest suite (existing tests plus the tests written for this story) against real Postgres and Redis.",
+        "covers": "AC6, regression"
+      },
+      {
+        "id": "T2",
+        "check": "50 simultaneous POST /chat requests from one user whose quota fits exactly 10: count LLM invocations, status codes and recorded usage.",
+        "covers": "AC1, AC2"
+      },
+      {
+        "id": "T3",
+        "check": "Over-quota requests must come back as HTTP 429, never 5xx.",
+        "covers": "AC1"
+      },
+      {
+        "id": "T4",
+        "check": "Recorded token usage must equal successful requests x cost (no leaks, no double counting).",
+        "covers": "AC2, AC3"
+      },
+      {
+        "id": "T5",
+        "check": "10,000 GET /chat/tokens requests at 200 concurrent users: error rate < 1%, p95 < 1500 ms.",
+        "covers": "AC4, AC5"
+      },
+      {
+        "id": "T6",
+        "check": "Run T2 and T5 against main as well, to prove the defect existed before this branch and is gone after it.",
+        "covers": "OA-214"
+      }
+    ],
+    "steps": [
+      {
+        "key": "functional",
+        "title": "Functional tests (pytest)",
+        "status": "passed",
+        "summary": "15 passed, 0 failed, 0 skipped"
+      },
+      {
+        "key": "attack",
+        "title": "Concurrency attack (50 parallel requests)",
+        "status": "passed",
+        "summary": "10 LLM calls for 10 allowed · 10 OK · 40 x 429 · 0 x 5xx"
+      },
+      {
+        "key": "accounting",
+        "title": "Token accounting",
+        "status": "passed",
+        "summary": "100 tokens recorded for 10 successful requests"
+      },
+      {
+        "key": "load",
+        "title": "Load test (10,000 requests)",
+        "status": "passed",
+        "summary": "0.00% errors · p95 781 ms · 341 req/s"
+      }
+    ],
+    "functional": {
+      "passed": 15,
+      "failed": 0,
+      "skipped": 0,
+      "cases": [
+        {
+          "name": "test_register",
+          "file": "tests/test_auth",
+          "status": "passed"
+        },
+        {
+          "name": "test_login",
+          "file": "tests/test_auth",
+          "status": "passed"
+        },
+        {
+          "name": "test_login_wrong_password",
+          "file": "tests/test_auth",
+          "status": "passed"
+        },
+        {
+          "name": "test_reserve_exceeds_limit_raises_429",
+          "file": "tests/test_token_tracker",
+          "status": "passed"
+        },
+        {
+          "name": "test_reserve_does_not_invoke_when_429",
+          "file": "tests/test_token_tracker",
+          "status": "passed"
+        },
+        {
+          "name": "test_concurrent_requests_cannot_exceed_limit",
+          "file": "tests/test_token_tracker",
+          "status": "passed"
+        },
+        {
+          "name": "test_exact_limit_succeeds",
+          "file": "tests/test_token_tracker",
+          "status": "passed"
+        },
+        {
+          "name": "test_refund_restores_usage",
+          "file": "tests/test_token_tracker",
+          "status": "passed"
+        },
+        {
+          "name": "test_refund_does_not_go_below_zero",
+          "file": "tests/test_token_tracker",
+          "status": "passed"
+        },
+        {
+          "name": "test_no_limit_allows_large_reservation",
+          "file": "tests/test_token_tracker",
+          "status": "passed"
+        },
+        {
+          "name": "test_limit_cache_is_used",
+          "file": "tests/test_token_tracker",
+          "status": "passed"
+        },
+        {
+          "name": "test_hashing",
+          "file": "tests/test_utils",
+          "status": "passed"
+        },
+        {
+          "name": "test_verify_password",
+          "file": "tests/test_utils",
+          "status": "passed"
+        },
+        {
+          "name": "test_create_access_token",
+          "file": "tests/test_utils",
+          "status": "passed"
+        },
+        {
+          "name": "test_decode_access_token",
+          "file": "tests/test_utils",
+          "status": "passed"
+        }
+      ],
+      "seconds": 6.6,
+      "output": "C:\\Users\\cityf\\OneDrive\\Desktop\\oneagent\\AI-Marketplace\\venv\\Lib\\site-packages\\pytest_asyncio\\plugin.py:306: PytestDeprecationWarning: The configuration option \"asyncio_default_fixture_loop_scope\" is unset.\r\nThe event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to \"function\" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: \"function\", \"class\", \"module\", \"package\", \"session\". Set it to \"fixture-scope\" to keep the current behavior.\r\n\r\n  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))\r\n...............                                                          [100%]\r\n============================== warnings summary ===============================\r\ntests/test_auth.py: 3 warnings\r\ntests/test_token_tracker.py: 33 warnings\r\n  C:\\AgentWorkspaces\\sandbox-env\\app\\utils\\token_tracker.py:48: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).\r\n    now = datetime.utcnow()\r\n\r\ntests/test_token_tracker.py: 15 warnings\r\n  C:\\AgentWorkspaces\\sandbox-env\\app\\utils\\token_tracker.py:55: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).\r\n    now = datetime.utcnow()\r\n\r\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\r\n15 passed, 51 warnings in 4.11s\r\n"
+    },
+    "attack": {
+      "concurrent": 50,
+      "tokensPerRequest": 10,
+      "tokenLimit": 100,
+      "allowed": 10,
+      "llmCalls": 10,
+      "ok": 10,
+      "rejected429": 40,
+      "serverErrors": 0,
+      "other": 0,
+      "finalUsage": 100
+    },
+    "load": {
+      "total": 10000,
+      "concurrency": 200,
+      "ok": 10000,
+      "errors": 0,
+      "errorRate": 0,
+      "p50": 557,
+      "p95": 781,
+      "p99": 925,
+      "max": 1115,
+      "rps": 341,
+      "seconds": 29.3,
+      "errorKinds": {}
+    },
+    "baseline": {
+      "commit": "43bf3f37d13ebad83245dec4f9d02762e1d5d8b9",
+      "measuredAt": "2026-11-25T08:31:07.558Z",
+      "attack": {
+        "concurrent": 50,
+        "tokensPerRequest": 10,
+        "tokenLimit": 100,
+        "allowed": 10,
+        "llmCalls": 15,
+        "ok": 9,
+        "rejected429": 0,
+        "serverErrors": 41,
+        "other": 0,
+        "finalUsage": 100
+      },
+      "load": {
+        "total": 10000,
+        "concurrency": 200,
+        "ok": 10,
+        "errors": 9990,
+        "errorRate": 0.999,
+        "p50": 46,
+        "p95": 81,
+        "p99": 30048,
+        "max": 30076,
+        "rps": 167,
+        "seconds": 60,
+        "errorKinds": {
+          "timeout (30s)": 228,
+          "connection ECONNREFUSED": 9762
+        }
+      }
+    },
+    "findings": [],
+    "harnessNotes": [
+      "Ran on this machine against real Postgres 15 (pgvector) and Redis 7 containers, recreated empty before each measurement.",
+      "The LLM is replaced by a stub that sleeps 0.4 s and counts invocations, so no model spend; every other code path is the real application.",
+      "The per-IP rate limiter is disabled during the attack and load test, because all virtual users share one IP.",
+      "The RAG embedding model is stubbed at import because document search is out of scope for this story."
+    ],
+    "commentUrl": "https://github.com/lakshaymittal789/ai-marketplace-qa-demo/pull/1#issuecomment-7157331591"
+  }
+}

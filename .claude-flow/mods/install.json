@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "installedAt": "2026-10-04T11:13:21.759Z",
+  "files": {
+    "C:\\Users\\cityf\\OneDrive\\Desktop\\POC\\.claude\\settings.json": {
+      "plugins": [
+        "ruflo-mods@ruflo",
+        "ruflo-swarm@ruflo",
+        "ruflo-console@ruflo"
+      ],
+      "marketplace": true,
+      "env": true,
+      "claudeInstalled": []
+    }
+  }
+}

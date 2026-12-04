@@ -3,7 +3,18 @@ export interface Story {
   title: string
   pts: number
   ac: string[]
+  notes?: string
+  qa?: boolean
 }
+
+const OA_214_NOTES = [
+  'Repository: OneAgent, a FastAPI + LangGraph backend using Postgres (SQLAlchemy, sync sessions) and Redis (redis.asyncio).',
+  'Relevant files: app/utils/token_tracker.py, app/routers/chat.py (POST /chat, GET /chat/tokens, the websocket), app/routers/auth.py (login reads the token limit).',
+  'Root causes found in triage: chat() calls agent.ainvoke() before checking the quota; increment_token() does INCRBY, then checks, then DECRBY, so concurrent requests see inflated totals; it raises a bare Exception that becomes HTTP 500; get_tokens_limit() runs a synchronous SQLAlchemy query directly on the event loop, which deadlocks the server once the 15-connection pool is exhausted.',
+  'Keep invoking the agent through the module-level `agent` object in app/routers/chat.py (agent.ainvoke / agent.astream). Keep endpoint paths and successful response shapes unchanged.',
+  'Write tests under tests/ with pytest and pytest-asyncio (already installed); do not add dependencies. Tests run against real Redis at REDIS_URL and Postgres at DATABASE_URL. Mock the agent instead of calling the LLM. app.utils.redis.redis_client is created at import time, so async tests must create their own redis.asyncio client per test (or patch it) to avoid cross-event-loop errors.',
+  'You cannot run the Python test suite in this workspace. After you finish, the QA Agent runs the full pytest suite, a 50-request concurrency attack, and a 10,000-request load test against your branch.',
+].join('\n')
 
 export interface Stage {
   name: string
@@ -13,10 +24,19 @@ export interface Stage {
 }
 
 export const STORIES: Story[] = [
+  { id: 'OA-214', title: 'Fix: token quota can be bypassed under concurrent load, and quota checks deadlock the API', pts: 8, qa: true, notes: OA_214_NOTES, ac: [
+    'The token quota is reserved before the agent runs. A request that would exceed it returns HTTP 429 with the remaining tokens and never invokes the agent.',
+    'Quota check-and-increment is a single atomic Redis operation, so concurrent requests can never push usage past the limit or wrongly reject a request that fits.',
+    'If the agent call fails after tokens were reserved, the reservation is refunded.',
+    'Reading the token limit never runs a blocking database query on the event loop (cache it in Redis and/or move it off the loop).',
+    'GET /chat/tokens stays healthy under 10,000 requests at 200 concurrent users: under 1% errors and p95 latency under 1.5 s.',
+    'Pytest tests cover the 429 path, atomic reservation under concurrency, and the refund.',
+  ] },
   { id: 'AB#2417', title: 'Generate and validate active session tokens for authenticated users', pts: 5, ac: ['Protected requests require a valid session token', 'Missing, expired or invalid tokens are rejected', 'Invalid tokens are treated as unauthenticated'] },
   { id: 'AB#2398', title: "Look up a user's group membership in Active Directory", pts: 3, ac: ['Return the groups for a given username', 'Unknown users return a clear message', 'Read-only access to the test directory'] },
   { id: 'AB#2421', title: 'Fix: report export fails when the date range is empty', pts: 2, ac: ['Empty range returns an empty file, not an error', 'A message tells the user nothing matched', 'A test covers the empty case'] },
   { id: 'AB#2440', title: 'Build a login page for the sandbox site', pts: 3, ac: ['A login page with email and password fields and a submit button', 'Submitting with an empty field shows an inline error without a page reload', 'Submitting a valid-looking email and non-empty password shows a success message'] },
+  { id: 'SEC-101', title: 'Fix: broken access control on GET /accounts/:id', pts: 3, ac: ["A user can fetch their own account by id", "A user requesting another user's account id gets 403, not their data", 'Denied cross-account attempts are recorded with the logAccessDenied audit helper', 'The route handler has a short doc comment describing its access-control contract', 'The fix is recorded in CHANGELOG.md for the audit trail', 'The existing regression test for cross-account access passes'] },
 ]
 
 const STAGES_SESSION_TOKENS: Stage[] = [
@@ -37,13 +57,31 @@ const STAGES_LOGIN_PAGE: Stage[] = [
   { name: 'Pull request', desc: 'Opens a PR with your template and a human reviewer.', agent: 'reviewer', log: ['PR opened to main, label ai-generated', 'reviewers assigned. agent cannot merge'] },
 ]
 
-export const STAGES_BY_STORY: Record<string, Stage[]> = { 'AB#2417': STAGES_SESSION_TOKENS, 'AB#2440': STAGES_LOGIN_PAGE }
+const STAGES_ACCESS_CONTROL: Stage[] = [
+  { name: 'Story analysis', desc: 'Checks the story is complete and testable.', agent: 'planner', log: ['reading SEC-101 and 3 acceptance criteria', 'found an existing failing regression test for this bug', 'story accepted by developer'] },
+  { name: 'Task planning', desc: 'Breaks the story into linked tasks.', agent: 'planner', log: ['created T-301 to T-303 under SEC-101', 'mapped each criterion to a test task'] },
+  { name: 'Repo context', desc: 'Express + TypeScript conventions.', agent: 'coder', log: ['detected Express 4 + TypeScript, accounts-api', 'traced GET /accounts/:id to its session lookup'] },
+  { name: 'Code generation', desc: 'Writes code on a feature branch from main.', agent: 'coder', log: ['branch agent/sec-101-...', 'added an ownership check before returning the account'] },
+  { name: 'Tests and validation', desc: 'Writes tests, runs the pipeline, fixes failures.', agent: 'tester', log: ['ran the existing Vitest suite', 'previously failing cross-account test now passes'] },
+  { name: 'Pull request', desc: 'Pushes the branch and opens a real GitHub PR.', agent: 'reviewer', log: ['branch pushed to origin', 'pull request opened. agent cannot merge'] },
+]
+
+const STAGES_QUOTA: Stage[] = [
+  { name: 'Story analysis', desc: 'Checks the story is complete and testable.', agent: 'planner', log: ['reading OA-214 and 6 acceptance criteria'] },
+  { name: 'Task planning', desc: 'Breaks the story into linked tasks.', agent: 'planner', log: ['mapped each criterion to a check'] },
+  { name: 'Repo context', desc: 'FastAPI, Redis and Postgres conventions.', agent: 'coder', log: ['traced POST /chat to the token tracker'] },
+  { name: 'Code generation', desc: 'Writes the fix and its tests on a feature branch.', agent: 'coder', log: ['branch agent/oa-214-...'] },
+  { name: 'QA Agent', desc: 'Pytest, a 50-request quota attack, a 10,000-request load test, then a verdict.', agent: 'tester', log: ['QA report ready'] },
+  { name: 'Pull request', desc: 'Opens a real GitHub PR with the QA report attached.', agent: 'reviewer', log: ['pull request opened. agent cannot merge'] },
+]
+
+export const STAGES_BY_STORY: Record<string, Stage[]> = { 'OA-214': STAGES_QUOTA, 'AB#2417': STAGES_SESSION_TOKENS, 'AB#2440': STAGES_LOGIN_PAGE, 'SEC-101': STAGES_ACCESS_CONTROL }
 export const STAGES: Stage[] = STAGES_SESSION_TOKENS
 
 export type DiffRow = { type: 'hunk' | 'add' | 'comment'; text: string }
 const DIFF_SESSION_TOKENS: DiffRow[] = [
   { type: 'hunk', text: '@@ new file @@' },
-  ...['using System;', 'using System.Security.Claims;', '', 'namespace Gensco.Auth;', '', 'public sealed class SessionTokenValidator', '{', '    private readonly ITokenStore _store;', '', '    public TokenResult Validate(string? token)', '    {', '        if (string.IsNullOrWhiteSpace(token))', '            return TokenResult.Unauthenticated("missing");'].map(text => ({ type: 'add' as const, text })),
+  ...['using System;', 'using System.Security.Claims;', '', 'namespace Netsmartz.Auth;', '', 'public sealed class SessionTokenValidator', '{', '    private readonly ITokenStore _store;', '', '    public TokenResult Validate(string? token)', '    {', '        if (string.IsNullOrWhiteSpace(token))', '            return TokenResult.Unauthenticated("missing");'].map(text => ({ type: 'add' as const, text })),
   { type: 'comment', text: 'Matches criterion 1: a missing token is rejected before any lookup.' },
   ...['', '        var session = _store.Find(token);', '        if (session is null)', '            return TokenResult.Unauthenticated("invalid");', '', '        if (session.ExpiresAt <= DateTime.UtcNow)', '            return TokenResult.Unauthenticated("expired");'].map(text => ({ type: 'add' as const, text })),
   { type: 'comment', text: 'Fixed in retry 1: this compared against DateTime.Now and failed the expiry test. UtcNow matches how tokens are stored.' },
